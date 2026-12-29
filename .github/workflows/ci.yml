@@ -1,0 +1,116 @@
+# Copyright (c) 2026 PotR3288
+# SPDX-License-Identifier: BSD-3-Clause
+# Manual/PR quality gate for the Rust host (same shape as edgecase ci.yml).
+# Runs on pull requests and on workflow_dispatch only; master pushes do not
+# spend Actions minutes; run it by hand before tagging. The release workflow
+# only builds at tag time. What this enforces on every PR or manual run:
+#   - fmt + clippy (0 warnings, -D warnings) + tests on Linux, stable toolchain
+#   - MSRV 1.88 test leg (rust-version in Cargo.toml)
+#   - native Windows MSVC leg: clippy + tests run under real MSVC, so
+#     cfg(windows) code paths are compiled and exercised on every PR or manual
+#     run; not just at release time.
+#   - macOS cross-compile legs (x86_64 + aarch64 darwin via cargo-zigbuild):
+#     compile-only gate for cfg(darwin) code paths, so a broken Mac target is
+#     caught on PR or manual run instead of at tag time. No packaging/upload here, 
+#     the release workflow owns artifact assembly; this job creates no releases.
+
+name: ci
+
+on:
+  pull_request: {}
+  workflow_dispatch: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: fmt
+        run: cargo fmt --all --check
+
+      - name: clippy (stable)
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: test (stable)
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        run: cargo test
+
+      - name: MSRV 1.88
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        run: |
+          rustup toolchain install 1.88 --profile minimal
+          cargo +1.88 test
+
+  windows-msvc:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Windows]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: clippy (MSVC)
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        shell: pwsh
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: test (native Windows, MSVC)
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        shell: pwsh
+        run: cargo test
+
+      # The release zip must carry the WinRing0 driver next to the exe; a
+      # deleted, renamed or LFS-stubbed file would otherwise surface only as
+      # "MSR: off" on a user's machine, months later.
+      - name: packaging inputs (WinRing0 driver) present
+        shell: pwsh
+        run: |
+          $d = "packaging/winring0/WinRing0x64.sys"
+          $l = "packaging/winring0/LICENSE"
+          foreach ($f in @($d, $l)) {
+            if (-not (Test-Path $f)) { Write-Output "missing: $f"; exit 1 }
+          }
+          $b = [IO.File]::ReadAllBytes($d)
+          if ($b.Length -le 4096 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) {
+            Write-Output "not a PE image: $d ($($b.Length) bytes)"; exit 1
+          }
+          Write-Output "ok: WinRing0x64.sys $($b.Length) bytes, license present"
+
+  # ── macOS cross-compile gate (no runner needed; zig bundles darwin sysroots) ─
+  macos-cross:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { rust_target: x86_64-apple-darwin }
+          - { rust_target: aarch64-apple-darwin }
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain + zigbuild
+        run: |
+          rustup update stable || rustup install stable && rustup default stable
+          rustup target add ${{ matrix.rust_target }}
+          pip install cargo-zigbuild ziglang
+
+      # Compile-only gate: proves cfg(darwin) code paths build for this arch.
+      # No packaging, no upload; release.yml owns artifact assembly.
+      - name: Build (release, cross-compiled for macOS)
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        run: cargo zigbuild --release --target ${{ matrix.rust_target }}
+
+      - name: Verify binary type
+        run: file target/${{ matrix.rust_target }}/release/xtminer

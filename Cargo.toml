@@ -1,0 +1,116 @@
+[package]
+name = "xtminer"
+version = "0.7.5"
+edition = "2021"
+# u64::is_multiple_of (mining hot loop) stabilized in 1.87; time 0.3.47 needs 1.88
+rust-version = "1.88"
+description = "Tari RandomX miner for xmrig_proxy"
+license = "BSD-3-Clause"
+
+[dependencies]
+# HTTP client. The proxy is localhost HTTP by default, but TLS stays available
+# for remote proxies via rustls; no openssl-sys system build dependency.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+# Async runtime. Only the current_thread runtime, #[tokio::main], and
+# tokio::time are used directly; reqwest enables anything else it needs.
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+
+# Signal handling for graceful Ctrl+C shutdown. Installs a C sigaction handler
+# (via libc, not the removed std::signal) whose work is done on a dedicated std
+# thread; independent of the tokio runtime, so Ctrl+C stays responsive even
+# while a mining section blocks the worker(s).
+signal-hook = "0.3"
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Hex encoding
+hex = "0.4"
+
+# CLI argument parsing
+clap = { version = "4", features = ["derive"] }
+
+# Config file parsing
+toml = "0.8"
+
+# Logging (tracing; same stack as edgecase): EnvFilter level control
+# (RUST_LOG wins at startup; logging.level applies live via hot-reload),
+# stdout + file appender to logs/miner.log (the GET /log?lines=N tail target).
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+
+# Note: Tari-specific types are not published to crates.io
+# Wallet address validation will use basic string parsing
+
+# RandomX mining (forked: Send+Sync on Cache/Dataset for shared dataset mode).
+# The fork vendors the RandomX C library in-tree (no submodule); the pin below
+# carries these local patches, newest first:
+#   - "Port RandomX v2 (tevador v2.0.1) into the vendored tree + expose
+#     RandomXFlag::FLAG_V2" (30481af); rx/2 support; the v1.2.3 -> v2.0.1
+#     delta applied in-tree with the local patches merged on top
+#   - "allocator: gate 1G huge pages by size (>= 1 GiB)" (a419142); protects
+#     cache and scratchpads; the 1 GiB dataset gating in main.rs relies on it
+#   - "add Send" (e7fad37)
+#   - "Add parallel dataset init and reinit_with_cache" (189c1da); used for
+#     threaded dataset generation (init_range), in-place seed reinit, and the
+#     RandomXVM null-check
+#   - "Add copy_from for per-NUMA dataset replicas" (bb12f9a); raw-buffer
+#     accessors + copy_from so each NUMA node gets a local dataset replica
+#     (xmrig's RxNUMAStorage scheme). Bump the rev to follow the fork.
+#   - "build: link libstdc++ on windows-gnu" + advapi32 target fix (29e2f28), 
+#     mingw-w64 cross builds of xtminer.exe need libstdc++ for RandomX's C++
+#     objects and advapi32 for its SeLockMemoryPrivilege calls; MSVC still
+#     links msvcrt.
+randomx-rs = { git = "https://github.com/PotR3288/randomx-rs.git", rev = "57b8b60e1090ad2d335e2869680363d8d882adad" }
+
+# Config hot-reload: shared cell for the live Config, swapped atomically by
+# the file watcher and read per-tick by the monitor/dispatcher.
+arc-swap = "1"
+
+# Host infrastructure shared with edgecase (config merge/mask machinery, HTTP
+# API core, config watcher, notifications transports, stratum framing).
+# BSD-3; GPL solver/host code must never be promoted into it.
+# The `tokio` feature enables nexus::stratum_async (the shared async session
+# core edgecase runs on) for xtminer's stratum transport.
+nexus = { git = "https://github.com/PotR3288/nexus.git", tag = "v0.4.0", features = ["tokio"] }
+
+# set_mempolicy() for per-NUMA dataset binding and sched_setaffinity() for
+# mining-thread core pinning (multi-node machines: each socket hashes against
+# its own local dataset replica).
+libc = "0.2"
+
+# Windows host integration (NUMA topology/affinity via processor groups, and
+# the WinRing0 driver for MSR writes). Target-gated: Linux builds never
+# compile or link it.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Console",
+] }
+
+[profile.release]
+# The Rust-side hot path (nonce writes, job dispatch) benefits from cross-
+# crate inlining; the hashing itself lives in the C library/JIT.
+lto = "thin"
+codegen-units = 1
+# Strip release binaries: no debugger/symbol cost is shipped.
+# `panic = "abort"` was considered and REJECTED on purpose: this codebase
+# relies on thread-panic containment (worker threads "exiting unexpectedly"
+# handling, dataset copy-thread panic joins); abort would turn any single
+# worker panic into a whole-miner death.
+strip = true
+
+[dev-dependencies]
+# wizard/check tests: temp dirs for atomic config writes.
+tempfile = "3"

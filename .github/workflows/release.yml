@@ -1,0 +1,267 @@
+# Copyright (c) 2026 PotR3288
+# SPDX-License-Identifier: BSD-3-Clause
+# Public release: assemble xtminer-vX.Y.Z-<target> archives on tag push and
+# publish them here, in the repo that holds the source.
+#
+# One home on purpose. A release asset in a private repo needs authentication to
+# download, and Tari Universe fetches with no token, so the Universe integration
+# waits for this repo to be public and released, rather than publishing artifacts
+# to a second, code-less repo and leaving consumers with two places to look.
+#
+# Universal-build strategy (glibc floor pinned at link time, not build host):
+#   - Host (Rust):  cargo-zigbuild with target .2.28; binary runs on any
+#     distro with glibc >= 2.28 (Ubuntu 18.04+, Debian 10+, RHEL 8+).
+#   Same floor as edgecase's release pipeline (edgecase adds a CUDA solver
+#   leg on top; xtminer is CPU-only, so this workflow is host-only).
+#
+# Prerequisites (one-time, repo settings): none; no fork deps, no deploy
+# keys (the randomx-rs fork is public, pinned by rev).
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-package:
+    runs-on: [self-hosted, Linux]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain + zigbuild
+        run: |
+          rustup update stable || rustup install stable && rustup default stable
+          rustup target add x86_64-unknown-linux-gnu
+          pip install cargo-zigbuild ziglang
+
+      - name: Build host (release, glibc 2.28 floor)
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        run: cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.28
+
+      - name: Stage + assemble tarball (packaging/package.sh)
+        env:
+          XTMINER_BIN: target/x86_64-unknown-linux-gnu/release/xtminer
+        run: ./packaging/package.sh
+
+      - name: Verify package contents
+        run: |
+          TARBALL=$(ls dist/xtminer-v*-linux-x86_64.tar.gz)
+          tar tzf "$TARBALL"
+          # Fresh directory every run: self-hosted runners reuse /tmp, and an
+          # older extraction here makes `find | head -1` inspect the wrong tree.
+          rm -rf /tmp/verify && mkdir -p /tmp/verify
+          tar xzf "$TARBALL" -C /tmp/verify
+          DIR=$(find /tmp/verify -maxdepth 1 -mindepth 1 -type d | head -1)
+          test -x "$DIR/xtminer" || { echo "host binary missing"; exit 1; }
+          test -f "$DIR/config-sample.toml" || { echo "config sample missing"; exit 1; }
+          test -f "$DIR/install.sh" || { echo "install.sh missing"; exit 1; }
+          test -f "$DIR/LICENSE" || { echo "LICENSE missing"; exit 1; }
+          test -f "$DIR/THIRD_PARTY_NOTICES.md" || { echo "THIRD_PARTY_NOTICES.md missing"; exit 1; }
+          file "$DIR/xtminer"
+          echo "glibc floor (highest required symbol version):"
+          objdump -T "$DIR/xtminer" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
+
+      - name: Stage dist for publishing
+        uses: actions/upload-artifact@v4
+        with:
+          name: xtminer-linux-x86_64
+          path: |
+            dist/xtminer-v*-linux-x86_64.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  # ── Windows: host (MSVC cargo), packaged as a zip ─────────────────────────
+  build-and-package-windows:
+    runs-on: [self-hosted, Windows]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: |
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Build host (release)
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        shell: pwsh
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Assemble zip (packaging/package.ps1)
+        shell: pwsh
+        run: .\packaging\package.ps1
+
+      - name: Verify package contents
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem dist/xtminer-v*-windows-x86_64.zip | Select-Object -First 1
+          $tmp = Join-Path $env:RUNNER_TEMP "verify"
+          Expand-Archive $zip.FullName -DestinationPath $tmp
+          $dir = Get-ChildItem $tmp -Directory | Select-Object -First 1
+          @("$($dir.FullName)\xtminer.exe", "$($dir.FullName)\config-sample.toml",
+            "$($dir.FullName)\install.ps1", "$($dir.FullName)\WinRing0x64.sys",
+            "$($dir.FullName)\WinRing0-LICENSE", "$($dir.FullName)\LICENSE",
+            "$($dir.FullName)\THIRD_PARTY_NOTICES.md") | ForEach-Object {
+            if (-not (Test-Path $_)) { Write-Output "missing: $_"; exit 1 }
+          }
+          # The packaged driver must be byte-identical to the tracked one: a
+          # placeholder or a stale copy would ship an MSR backend that cannot
+          # load, which shows up only as "MSR: off" on a user's machine.
+          $want = (Get-FileHash packaging/winring0/WinRing0x64.sys -Algorithm SHA256).Hash
+          $got  = (Get-FileHash "$($dir.FullName)\WinRing0x64.sys" -Algorithm SHA256).Hash
+          if ($want -ne $got) { Write-Output "WinRing0x64.sys hash mismatch: $got != $want"; exit 1 }
+          Write-Output "package ok: exe + config + install + WinRing0x64.sys (hash verified)"
+
+      - name: Stage dist for publishing
+        uses: actions/upload-artifact@v4
+        with:
+          name: xtminer-windows-x86_64
+          path: |
+            dist/xtminer-v*-windows-x86_64.zip
+            dist/SHA256SUMS-windows-x86_64.txt
+          if-no-files-found: error
+
+  # ── macOS: cross-compiled on Linux via cargo-zigbuild (unsigned) ───────────
+  # No macOS runner needed: zig bundles the darwin sysroots for both arches.
+  # Binaries are unsigned; Gatekeeper quarantine is handled by
+  # packaging/install-macos.sh (xattr -d com.apple.quarantine).
+  build-and-package-macos:
+    runs-on: [self-hosted, Linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { rust_target: x86_64-apple-darwin, xtminer_target: macos-x86_64 }
+          - { rust_target: aarch64-apple-darwin, xtminer_target: macos-aarch64 }
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain + zigbuild
+        run: |
+          rustup update stable || rustup install stable && rustup default stable
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          pip install cargo-zigbuild ziglang
+
+      - name: Build (release, cross-compiled for macOS)
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        run: cargo zigbuild --release --target ${{ matrix.rust_target }}
+
+      - name: Stage + assemble tarball (packaging/package.sh)
+        env:
+          XTMINER_TARGET: ${{ matrix.xtminer_target }}
+          XTMINER_BIN: target/${{ matrix.rust_target }}/release/xtminer
+        run: ./packaging/package.sh
+
+      - name: Verify package contents
+        run: |
+          TARBALL=$(ls dist/xtminer-v*-${{ matrix.xtminer_target }}.tar.gz)
+          tar tzf "$TARBALL"
+          rm -rf /tmp/verify && mkdir -p /tmp/verify
+          tar xzf "$TARBALL" -C /tmp/verify
+          DIR=$(find /tmp/verify -maxdepth 1 -mindepth 1 -type d | head -1)
+          test -x "$DIR/xtminer" || { echo "macOS binary missing"; exit 1; }
+          test -f "$DIR/config-sample.toml" || { echo "config sample missing"; exit 1; }
+          test -f "$DIR/install-macos.sh" || { echo "install-macos.sh missing"; exit 1; }
+          test -f "$DIR/LICENSE" || { echo "LICENSE missing"; exit 1; }
+          test -f "$DIR/THIRD_PARTY_NOTICES.md" || { echo "THIRD_PARTY_NOTICES.md missing"; exit 1; }
+          file "$DIR/xtminer"
+
+      - name: Stage dist for publishing
+        uses: actions/upload-artifact@v4
+        with:
+          name: xtminer-${{ matrix.xtminer_target }}
+          path: |
+            dist/xtminer-v*-${{ matrix.xtminer_target }}.tar.gz
+            dist/SHA256SUMS-${{ matrix.xtminer_target }}.txt
+          if-no-files-found: error
+
+  # ── Publish: one job, one release, one manifest ──────────────────────────
+  # The three build jobs run in parallel and each ships its own per-target
+  # checksum file (package.sh: SHA256SUMS for Linux, SHA256SUMS-<target>.txt
+  # otherwise). Consumers want ONE manifest, and three jobs creating the same
+  # release race into 422s, so publishing is a single step here.
+  #
+  # Releases are published HERE, in the repo that holds the source. No second
+  # distribution repo: a release asset in a private repo needs auth to download
+  # and Tari Universe fetches with no token, so the Universe integration is gated
+  # on this repo being public and having a real release, which it is by the time
+  # that pull request is submitted. A parallel artifacts-only repo would only
+  # leave consumers with two homes and a provenance record pointing at the one
+  # without the code.
+  publish:
+    needs: [build-and-package, build-and-package-windows, build-and-package-macos]
+    runs-on: [self-hosted, Linux]
+    env:
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - name: Clean the workspace dist directory
+        run: |
+          # Self-hosted runners reuse the workspace, so a previous job's
+          # staging directory can survive here and be mistaken for an asset.
+          rm -rf dist
+
+      - name: Collect artifacts from every build job
+        uses: actions/download-artifact@v4
+        with:
+          pattern: xtminer-*
+          merge-multiple: true
+          path: dist
+
+      - name: Refuse to publish anything but a tag
+        run: |
+          # workflow_dispatch is here for a dry run only: on a branch ref_name is
+          # a branch, and a release named after a branch is a mistake nobody
+          # would notice until Universe pinned it.
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            echo "publish runs on tags only (got ${GITHUB_REF_TYPE} ${GITHUB_REF_NAME})"
+            exit 1
+          fi
+
+      - name: Merge per-target manifests into one SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          # Every target's manifest, concatenated and deduplicated. Sorting keeps
+          # the file stable across reruns, which matters because Universe pins
+          # this manifest's contents per asset.
+          # Windows manifests are written by PowerShell and carry CRLF; strip the CR
+          # before matching names, or the exact-match grep below never hits.
+          cat SHA256SUMS* | tr -d '\r' | awk 'NF == 2 { print $1 "  " $2 }' | sort -k2 -u > SHA256SUMS.txt
+          rm -f SHA256SUMS SHA256SUMS-*.txt
+          ls -l
+          # Every archive must have exactly one line, or a consumer would fail
+          # its checksum lookup after the download.
+          for asset in xtminer-v*; do
+            [ -f "$asset" ] || continue
+            grep -q "  ${asset}$" SHA256SUMS.txt || { echo "no checksum for $asset"; exit 1; }
+          done
+          echo "manifest ok:"
+          cat SHA256SUMS.txt
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd dist
+          api="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          prerelease=false
+          case "$VERSION" in *-*) prerelease=true ;; esac
+          body="xtminer $VERSION, built from ${{ github.sha }}. Tari Universe pins the archives below by SHA-256 from the SHA256SUMS.txt manifest."
+          # REST directly: the self-hosted Linux runner has no gh CLI.
+          payload=$(python3 -c 'import json,sys; print(json.dumps({"tag_name":sys.argv[1],"name":"xtminer "+sys.argv[1],"body":sys.argv[2],"draft":False,"prerelease":sys.argv[3]=="true"}))' "$VERSION" "$body" "$prerelease")
+          resp=$(curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" -d "$payload" "$api/releases")
+          upload=$(printf '%s' "$resp" | python3 -c 'import json,sys; print(json.load(sys.stdin)["upload_url"].split("{")[0])')
+          for f in xtminer-v* SHA256SUMS.txt; do
+            [ -f "$f" ] || continue
+            curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" --data-binary @"$f" "$upload?name=$f" >/dev/null
+            echo "uploaded $f"
+          done
+

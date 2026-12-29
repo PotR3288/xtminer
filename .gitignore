@@ -1,0 +1,7 @@
+/target
+/logs
+/config.toml
+dist/
+# Windows cross-build artifacts (package.sh / CI output)
+/xtminer-*-mingw.exe
+/xtminer-bundle/

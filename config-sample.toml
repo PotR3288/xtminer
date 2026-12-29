@@ -1,0 +1,199 @@
+# XTMiner; sample configuration. Copy to config.toml and edit.
+#
+# The first pool below is already enabled with a live pool endpoint: the one
+# required edit is wallet_address, your own Tari payout address. Run
+# `xtminer --check` after editing and it names anything else that is missing.
+#
+# Layout:
+#   [[pool]]       ; pools, in priority order (where work comes from, who it pays)
+#   [mining]       ; mining behavior (VMs, template polling, SMT, priority)
+#   [network]      ; reconnect pacing shared by every pool
+#   [randomx]      ; RandomX tuning (huge pages, MSR power management)
+#   [display]      ; what appears on screen and how often
+#   [logging]      ; log level (live via hot-reload)
+#   [notifications]; alert thresholds and report cadence (the miner raises events only)
+#   [api]          ; xmrig-compatible HTTP API
+#   [donations]    ; donation percentage (recipients are hard-coded)
+#   [centcom]      ; managed configuration from a fleet service
+#   [tuning]       ; stored --bench-sweep verdict (auto-managed; do not hand-edit)
+#
+# Every key here is validated strictly: an unknown section or key is a LOAD
+# ERROR, not a warning (that is what catches typos before they silently do
+# nothing). The flip side is a deploy-ordering rule: a config containing a
+# key that an older binary does not know will refuse to start on that binary.
+# Ship the new binary first, or pass new knobs as CLI flags (--threads,
+# --priority, --randomx-mode) until every rig in the fleet is updated.
+
+# ── Pools ────────────────────────────────────────────────────────────────
+# One [[pool]] block per work source, listed in priority order. The miner
+# starts on the FIRST enabled entry and fails over to the next when a pool is
+# down (3 consecutive failures; it retries after 60 s and can fail back).
+# Proxy and stratum entries may be mixed freely in one chain.
+#
+# TO ADD ANOTHER POOL: copy any [[pool]] block below, change url + wallet.
+# At least one entry must end up with enabled = true (or the key omitted),
+# the miner refuses to start with no enabled pool.
+# Pool edits are LIVE; no restart needed (changing `algorithm` is the only
+# exception; it rebuilds the RandomX engine).
+
+[[pool]]
+# direct stratum pool; enabled, so this file mines once wallet_address is set
+url = "ca.lproute.com:9118"
+work_source = "stratum"          # "stratum" (a pool) or "proxy" (xmrig_proxy on your own node)
+wallet_address = ""              # REQUIRED for stratum: shares without a wallet pay nobody.
+                                 # A Tari payout address is base58 starting with 12 (or a
+                                 # tari: URI). Tari Universe includes a wallet; an exchange
+                                 # that lists XTM can withdraw to one. Address only: the rig
+                                 # name goes in worker_id.
+worker_id = "RIG-NAME"           # rig name: stratum login + notification "Miner ID"
+worker_separator = "."           # login is WALLET<sep>worker; LuckyPool rejects "/", Kryptex takes either
+password = "x"                   # stratum login password ("x" is the xmrig convention)
+
+[[pool]]
+# local xmrig_proxy in your Tari daemon
+url = "http://YOUR-TARI_NODE:PORT"   # proxy URL with port
+wallet_address = ""              # payout wallet address. EMPTY means the daemon mines to ITS address!
+worker_id = "RIG-NAME"          # rig name: stratum login + notification "Miner ID"
+enabled = false                  # set true or remove to activate
+
+# Optional per-pool keys (defaults shown; omit any you don't need):
+#   work_source      = "proxy" or "stratum"    # where work comes from
+#   worker_separator = "/"        # stratum login separator: login = WALLET<sep>WORKER;
+#                                 # an empty worker_id sends the bare wallet (some pools
+#                                 # reject any suffix). Per pool; differs by pool.
+#   password         = "x"        # stratum login password
+#   algorithm        = "rx/tari"  # all ENABLED pools must share one algorithm;
+#                                 # one engine per run, so Tari and Monero need
+#                                 # two configs and two processes
+#                                  # ("rx/0"/"rx/monero" are accepted aliases, 
+#                                  # same engine; the blob classifier decides
+#                                  # which coin each pool's jobs belong to)
+#                                  # "rx/2" (RandomX v2) is registered but
+#                                  # dormant until Monero announces its
+#                                  # activation height; no pool serves rx/2
+#                                  # jobs yet; Monero-dialect pools only)
+
+[mining]
+max_randomx_vms = 0                # RandomX VMs; 0 (default) = auto: the [tuning] verdict when its
+                                   # CPU fingerprint matches, else all logical cores. Any value >= 1
+                                   # is explicit and outranks [tuning] (L3-capped). RESTART-required.
+allow_smt = true                   # let VMs land on SMT sibling pairs (default true; measured
+                                   # across fleet --bench-sweep runs, SMT wins TOTAL throughput).
+                                   # Only applies with an explicit max_randomx_vms >= 1; auto (0)
+                                   # always uses all logical cores. RESTART-required.
+template_poll_interval_secs = 5  # background template poll; 0 disables the poller. RESTART-required
+priority = 0                       # process priority, xmrig scale: 0 leave alone, 1 idle,
+                                   # 2 nice 10, 3 normal, 4 nice -5, 5 high / nice -10.
+                                   # --priority overrides. Negative nice needs root/CAP_SYS_NICE;
+                                   # a rejected level warns and mining continues. RESTART-required.
+
+[network]
+reconnect_delay_secs = 5           # pause before re-dialling after a dropped connection, a login
+                                   # failure or a pool switch (default 5). Range 1-300: 0 would
+                                   # hot-loop against a pool that is rate-limiting the miner. Shared by
+                                   # every pool in the failover chain.
+
+[randomx]
+huge_pages = true                # Linux: auto-raise vm.nr_hugepages (root); Windows: attempt
+                                 # 2 MB large pages (needs elevation / "Lock pages in memory").
+                                 # RESTART-required
+# The dataset also tries 1 GiB hugetlb pages (Linux only): a separate pool from
+# vm.nr_hugepages, raised at /sys/kernel/mm/hugepages/hugepages-1048576kB
+# (3 pages per NUMA node). Runtime reservation often fails on fragmented
+# memory; for reliable 1 GiB dataset pages, reserve at boot:
+#   kernel cmdline: default_hugepagesz=1G hugepagesz=1G hugepages=N (N = 3 × NUMA nodes)
+# Without the pool the dataset silently falls back to 2 MiB pages (the actual
+# page size in use is logged once the dataset is built). Windows: no 1 GiB
+# large pages exist; the dataset uses 2 MB large pages or 4 KB fallback.
+mode = "auto"                      # RandomX memory layout: auto (-> fast) | fast | light.
+                                   # fast = full ~2 GiB dataset per NUMA node, maximum hashrate.
+                                   # light = no dataset, one shared 256 MiB cache; 4-8x slower
+                                   # per thread but a fraction of the memory and instant seed
+                                   # changes (measured 2.41 GB -> 279 MB peak RSS). Use it when
+                                   # the box must stay usable. --randomx-mode overrides. RESTART-required
+# wrmsr; MSR power-management writes. Left unset = platform default:
+#   Linux: true  (needs root or CAP_SYS_RAWIO + the `msr` kernel module)
+#   Windows: false (needs an elevated process + WinRing0x64.sys next to the exe,
+#                  which HVCI / Secure Boot / the vulnerable-driver blocklist
+#                  usually refuses; see README "MSR ... OFF by default")
+# Set explicitly to override in either direction. RESTART-required
+rdmsr = true                     # restore original registers on shutdown. RESTART-required
+# msr = ["0xc0011020:0x0"]       # custom writes, xmrig "REG:VALUE[:MASK]" format (RESTART-required)
+
+[display]
+hashrate_report_secs = 10        # report interval; 0 disables the periodic line. LIVE-reloadable
+# hashrate_windows = ["30", "5m", "15m", "1h"]   # rolling windows shown per report; LIVE-reloadable
+# show_total_hashes = false         # append cumulative session hash count to each report; LIVE-reloadable
+# per_vm_hashrate = false            # log a per-VM rate breakdown after each report (vm[N][cCORE] rate); LIVE-reloadable
+hash_logging_interval = 50000    # hashes between per-VM debug lines; 0 disables. RESTART-required
+
+[logging]
+level = "info"                   # error | warn | info | debug | trace. LIVE-reloadable (RUST_LOG wins at startup)
+
+[notifications]
+# Alert/report policy only: this miner sends no email and has no SMTP keys.
+# It raises unified events on its status API and event feed; whatever consumes
+# them is up to the operator.
+report_interval_secs = 3600      # LIVE-reloadable: cadence of periodic report events; 0 disables
+hashrate_drop_threshold = 0.9    # LIVE-reloadable: drop-alert threshold (fraction of EMA); 1.0 disables
+block_gap_threshold_secs = 0     # RESTART-required: gap alert threshold (0 = disabled)
+block_gap_cooldown_secs = 3600   # RESTART-required: gap alert cooldown
+block_gap_confirm_secs = 120     # RESTART-required: anti-flap confirmation
+
+[api]
+# xmrig-compatible HTTP API, loopback only
+enabled = false                  # --api enables it for the run (CLI wins over file). RESTART-required
+port = 18088                     # --api-port overrides for the run (does not enable). RESTART-required
+token = ""                       # Bearer token; empty = no auth. Per-run overrides, in precedence order:
+#                                  #   --api-token-file > XTMINER_API_TOKEN env var > --api-token
+#                                  # none of them enable the API; a flag value is visible in /proc/<pid>/cmdline
+
+[donations]
+# default 1%; set 0 to opt out (LIVE-reloadable; --donation-percent overrides)
+# Percentage of mining units (blocks/sessions) donated, in [0, 100]. The
+# wizard asks for it on the first run (Enter keeps 1, 0 turns it off); values
+# outside that range are treated as 0. Recipients are not
+# configurable: they are hard-coded and split evenly; half to the
+# xtminer/edgecase developers, half to the Tari development community
+# (see nexus::donation and README).
+percent = 1
+# Pool a donation session runs on when the selected pool's wallet is a
+# Monero address and no enabled chain entry can take the Tari donation login.
+# Default ca.lproute.com:9118 (LuckyPool); override with any host:port stratum
+# endpoint that accepts Tari addresses (e.g. a Kryptex xtm-rx-* pool). The
+# donation login carries your pool's most recent job difficulty, so the share
+# cadence matches your pool.
+# fallback_pool_url = "ca.lproute.com:9118"
+
+# [centcom]
+# Managed configuration from a fleet service. Omit the whole section to run
+# purely on local config: the SECTION is optional, but if present,
+# address/miner_id/token are all required (the parse rejects a partial block).
+# An unreachable service never blocks mining (the last cached document is
+# used; with no cache either, the miner runs on its local config alone).
+# Uncomment the header AND fill in all three identity fields to enable it.
+# address = "http://YOUR-FLEET-HOST:8090"   # service URL; plain HTTP on a trusted LAN by design (no TLS in the client)
+# miner_id = "xtminer-1"                  # this miner's profile id on the service (it rejects any other pairing)
+# token = "..."                          # per-miner bearer token, shown once when the profile is created/rotated
+# poll_secs = 300                        # config re-poll interval; floor 10 s. Default 300
+# heartbeat_secs = 30                    # fleet-status heartbeat interval; floor 10 s. Default 30
+
+# ── CLI overrides ────────────────────────────────────────────────────────
+# Per-run flags; each wins over this file (and any managed value) for
+# that run only; the file is never modified by them.
+#   -c, --config PATH        config file path (default ./config.toml)
+#   -v, --verbose            debug logging for this run (overrides [logging])
+#   --check                  pre-flight self-test (config, endpoints, privileges); exits, never mines
+#   --wizard                 interactive first-run setup; writes a minimal config.toml
+#   --bench SECONDS          hashrate benchmark at the configured VM count (no proxy needed)
+#   --bench-sweep SECONDS    bench every VM count and store the winner in [tuning] (needs -c/--config)
+#   --report-secs SECONDS    overrides display.hashrate_report_secs for this run
+#   --show-total-hashes      enables display.show_total_hashes for this run
+#   --per-vm-hashrate        enables display.per_vm_hashrate for this run
+#   --api                    enable the HTTP API for this run (can only enable, never disable)
+#   --api-port PORT          overrides api.port for this run (does not enable)
+#   --api-token TOKEN        overrides api.token for this run (visible in /proc/<pid>/cmdline; prefer --api-token-file or XTMINER_API_TOKEN)
+#   --api-token-file PATH    read the API bearer token from a file (preferred over --api-token)
+#   --donation-percent PCT   overrides donations.percent for this run (and hot-reload edits until exit)
+
+

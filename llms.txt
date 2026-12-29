@@ -1,0 +1,80 @@
+# XTMiner
+
+> Tari RandomX CPU miner: xmrig_proxy JSON-RPC or direct stratum pools. Linux x86_64 (glibc >= 2.28), Windows x86_64, macOS (Intel + Apple Silicon); BSD-3-Clause. Current version: 0.7.5.
+
+Use this index to answer questions about xtminer. Read the linked files for details.
+
+## Availability (read this first)
+
+- xtminer is public and released: versioned tarballs and `SHA256SUMS` are published on GitHub Releases, and the one-liner below installs the latest. To build from source instead, clone the repo and run `cargo build --release` (needs only a C/C++ compiler).
+- One-liner install (downloads the latest release, verifies `SHA256SUMS`, installs to `~/xtminer`; the installer leaves `config-sample.toml` beside the binary as a reference, plus the `LICENSE` and `THIRD_PARTY_NOTICES.md` attribution files, and the wizard writes `config.toml`): `curl -fsSL https://raw.githubusercontent.com/PotR3288/xtminer/main/packaging/bootstrap.sh | bash`. Pin a version (stay on / drop back) with `XTMINER_VERSION=vX.Y.Z bash -c "$(curl -fsSL https://raw.githubusercontent.com/PotR3288/xtminer/main/packaging/bootstrap.sh)"`; the env var must prefix `bash`, not sit on the curl side of a pipe, or it is silently dropped and "latest" installs instead.
+
+## Agent quick start (3 questions, ~5 minutes)
+
+An agent can set a user up by asking only: (1) stratum pool or local xmrig_proxy? (2) pool endpoint (default stratum example: `ca.lproute.com:9118`, LuckyPool's Tari RandomXT port, vardiff from ~100K; proxy default `http://127.0.0.1:18085`, the port a stock `minotari_node` serves its xmrig_proxy on, so take the port from the node's `xmrig_proxy_address` if it was changed); (3) payout wallet address (required; a Tari address is base58 starting with `12` or a `tari:` URI, and the user may need help getting one: Tari Universe includes a wallet, and an exchange that lists XTM can withdraw to one; an empty wallet means the proxy/daemon mines to ITS address; the wizard decodes the address when it is entered and names a checksum, network or wrong-coin defect). Optional 4th: rig name (default "XTMiner"). The wizard then asks the donation percent (Enter keeps 1, 0 turns it off).
+
+1. `xtminer --wizard`; asks exactly those questions (mode, endpoint, wallet, rig name, then the donation percent, where Enter keeps 1 and 0 turns it off) and writes `./config.toml` mode 600; refuses to overwrite an existing file. It writes to the `--config PATH` path if given, else `./config.toml` relative to the CWD; run it from a stable directory. At the end it OFFERS (a) a `--bench-sweep` run (10/20/30 s per point with a time estimate, Enter = skip; verdict written into the config's [tuning]) and (b) a live mining session right away (`[y/N]`, default N): accepted, it re-execs xtminer without `--wizard` (full normal startup) after the sweep and mines until Ctrl+C. Both offers only appear on an interactive TTY; a piped/scripted wizard can never start a session.
+2. `xtminer --check`; pre-flight self-test (config, pool chain, wallet presence plus the address decoded against the coin that pool's `algorithm` pays, endpoint TCP reachability, root privileges for huge pages/MSR as warning only, API port). Exit 1 iff a failure; fix anything it reports, then re-run. A wallet defect is a warning, not a failure: the pool decides at login.
+3. `xtminer -c config.toml`; mines. Connection line names the active pool; hashrate lines every `display.hashrate_report_secs` (default 10 s). First accepted share can take 2–20 minutes; live hashrate with 0 shares is normal early.
+
+Non-interactive alternative: skip the wizard and write a minimal config.toml directly, e.g.
+
+```toml
+[[pool]]
+url = "ca.lproute.com:9118"
+work_source = "stratum"
+wallet_address = "12..."        # required for stratum; base58, starts with 12
+worker_id = "my-rig"
+password = "x"
+```
+
+then run `xtminer --check && xtminer -c config.toml`. Everything else has defaults. Stratum nonce width is auto-detected per pool at connect (32-bit pools like luckypool.io / lproute.com need nothing; the old `nonce_width` key/flag are deprecated no-ops).
+The shipped `config-sample.toml` already carries one enabled stratum pool with a live endpoint and an empty `wallet_address`, so the same result is `cp config-sample.toml config.toml` plus that one field; `--check` names anything else missing.
+
+Opt-outs to flag to the user up front: `[donations] percent` defaults to 1% (donation ON); set `0` to opt out. Recipients are hard-coded and not configurable: the donation is split 50/50 between the xtminer developer and the Tari community developer fund. Huge pages/MSR want root; without it the miner continues at lower hashrate.
+
+## Knowing it works
+
+- Connection line naming the active pool; automatic failover on pool death (3 consecutive connection failures; share rejections strike separately).
+- Hashrate lines every display.hashrate_report_secs (default 10). `--per-vm-hashrate` adds a per-VM breakdown line (`vm3[c9] 412 H/s`); useful for spotting contention.
+- First start, and every seed change the pool pushes, builds the RandomX dataset before mining: one console line per 10% with the item count and an ETA, then `dataset build 100%`. The wait is normal and scales with CPU count and page size.
+- `--bench SECONDS` measures hashrate on a fixed seed with no pool needed; use it to verify the install before touching a pool.
+- `--bench-sweep SECONDS` benches every VM count from 1 up to all logical cores (SECONDS per point, one shared dataset; the sweet-spot curve of total hashrate vs VM count) and writes the argmax (ties → fewer VMs) plus the full curve into the [tuning] section of config.toml. Later runs apply the verdict automatically while the CPU fingerprint matches (mining.max_randomx_vms = 0); re-run to refresh, delete the section or set an explicit VM count to override. First load on a machine with no matching verdict: the miner offers the sweep interactively (10/20/30 s per point with time estimates; Enter skips) and, if accepted, runs it and continues on the fresh verdict; non-interactive runs just print a one-line tip. Skipped when max_randomx_vms is explicit.
+- Why the VM-count optimum is not "all cores": each VM owns a ~2 MiB scratchpad and streams the shared dataset, so VMs sharing one L3 slice slow each other down (the peak can sit well below the thread count on split-L3 CPUs), while SMT siblings still add throughput while the cache is unsaturated (the peak can exceed the physical core count). Where it lands is topology-dependent, so xtminer measures it rather than guessing.
+- Payout timing: shares arrive in minutes, money at the pool's own minimum. A zero balance for days on a desktop CPU is normal, so say that before the user concludes the miner is broken.
+
+## Configuration
+
+- Full sample with comments: config-sample.toml, kept in sync with the shipped default.
+- Layout: one [[pool]] entry per work source (proxy or stratum), ordered failover chain; algorithm "rx/tari" per pool, all enabled pools must match because RandomX builds a single dataset, so Tari and Monero at once means two configs and two processes; "rx/2" = RandomX v2, registered but dormant until Monero announces its activation height (Monero-dialect stratum pools only, cannot mine Tari blobs); [mining] VM count (0 = auto: [tuning] verdict or all logical cores) + allow_smt (default true; only applies with an explicit max_randomx_vms >= 1, auto always uses logical cores) + template poll (restart-required); [randomx] huge_pages/wrmsr/rdmsr (need root); [display] report cadence; [logging]; [notifications] alert thresholds and report cadence (the miner raises events only; no mailer config); [api] xmrig-compatible HTTP (off by default, default port 18088); [donations] percent.
+- CLI overrides beat the file for the whole run: -c config, -v verbose, --bench SECONDS, --bench-sweep SECONDS (needs -c), --report-secs, --show-total-hashes, --per-vm-hashrate, --api, --api-port, --api-token, --api-token-file, --donation-percent, --check, --wizard. Override flags are enable-only: omitting --api never disables an api.enabled=true file value.
+- API token: prefer `--api-token-file PATH` or the `XTMINER_API_TOKEN` env var over `--api-token` (argv is world-readable in /proc). GET /config masks secrets with `*`; GET+PUT /1|2/config and POST /json_rpc (pause/resume/stop/restart) work like xmrig's API.
+- Hot reload: config edits apply live (~2 s); pool list changes take effect without restart. VM count and algorithm changes need a restart.
+
+## Behavior notes
+
+- NUMA: automatic per-socket dataset replicas + core pinning on multi-socket hosts (one ~2 GiB replica per socket, allocated locally).
+- Failover: starts on first enabled pool, sequential fallback on connection failure; proxy<->stratum transitions allowed.
+- MSR modulation and huge pages are best-effort; without root the miner continues with lower hashrate.
+- Huge pages: the 2 MiB pool (`vm.nr_hugepages`, per-NUMA-node on multi-socket) covers cache + scratchpads; the dataset additionally tries 1 GiB hugetlb pages (fork maps >= 1 GiB allocations with MAP_HUGE_1GB) from a separate pool; raised at `/sys/kernel/mm/hugepages/hugepages-1048576kB` (3 pages/node) when writable; runtime reservation often fails once memory is fragmented, so reserve at boot (`default_hugepagesz=1G hugepagesz=1G hugepages=3`). The page size the dataset actually landed on is logged once after it builds (`dataset page size: …` from /proc/self/smaps). Windows has no 1 GiB large pages (GetLargePageMinimum is 2 MB); the pool is raised/restored on exit, including the hard force-quit path.
+- Logs: logs/miner.log via a tracing file appender (level live-adjustable via config hot-reload; RUST_LOG wins at startup). Run from a CWD containing config.toml; log dir is relative to it.
+
+## Building from source
+
+- `cargo build --release`. The RandomX fork is fetched by rev from PotR3288/randomx-rs and the shared nexus crate by rev from PotR3288/nexus; both must be reachable.
+- Linux universal binary: `cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.28` pins the glibc floor at 2.28 (Ubuntu 18.04+/Debian 10+/RHEL 8+). Sanity-check with `objdump -T <bin> | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -3`.
+- Windows (MSVC): x64 Native Tools prompt + VS Build Tools 2022 (C++ workload) + Ninja (winget install Ninja-build.Ninja). LLVM (winget install LLVM.LLVM) auto-selects clang-cl for the RandomX C++ layer; with the current randomx-rs pin, clang-cl and cl.exe are within noise, so LLVM is optional. `cargo clean -p randomx-rs` after installing LLVM. `RANDOMX_MSVC_CXX=<path to clang-cl.exe>` forces a compiler; `0`/`cl` forces stock.
+- Windows (GNU/MSYS2): mingw-w64-x86_64-{gcc,ninja,cmake,rust}; `cargo build --release --target x86_64-pc-windows-gnu`. The fork sets RandomX ARCH=native automatically on windows-gnu; needs libstdc++ + advapi32.
+- macOS (Intel + Apple Silicon): native `cargo build --release` on the Mac after `xcode-select --install` (C/C++ toolchain) + rustup; RandomX's JIT compiles for the host ISA at runtime. Cross-build from Linux with cargo-zigbuild (`--target x86_64-apple-darwin` / `aarch64-apple-darwin`), that is how release binaries are produced. No huge pages, no MSR modulation, and no core pinning on macOS (thread affinity slots are unordered, not core bitmasks); mining works unpinned at a lower hashrate; --check reports these as unavailable, not failures. Release tarballs ship unsigned: Gatekeeper may need right-click→Open or `xattr -d com.apple.quarantine` once.
+- RandomX ARCH override: `RANDOMX_ARCH=native cargo build --release` for a CPU-specific Linux/MSVC build; Linux/MSVC defaults to `default` so release binaries stay portable.
+- Release pipeline (tag push triggers .github/workflows/release.yml): Linux via cargo-zigbuild with the glibc 2.28 floor, Windows MSVC on windows-2022, both macOS targets cross-built via cargo-zigbuild on the same runner; packaging/package.sh assembles per-target tarballs + checksums (combined SHA256SUMS for Linux, SHA256SUMS-<target>.txt otherwise); bootstrap.sh is the one-liner installer for Linux and macOS.
+
+## Key files
+
+- README.md; full user documentation
+- config-sample.toml; every config key, commented
+- THIRD_PARTY_NOTICES.md; every third-party component and the license text for each
+- src/config.rs; config schema (deny_unknown_fields)
+- src/pool_failover.rs; failover chain semantics (engine lives in the shared nexus crate)
+- src/onboard.rs; --check and --wizard implementation
+- src/api.rs; HTTP API payloads (transport, routing and auth are the shared nexus layer)
