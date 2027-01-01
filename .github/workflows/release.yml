@@ -252,6 +252,25 @@ jobs:
           set -euo pipefail
           cd dist
           api="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          # Re-running against an already-published tag is a no-op, not an error:
+          # POST /releases 422s when the release exists. Verify the existing
+          # release carries every asset this run built and skip; a missing one
+          # means an earlier run died mid-upload, and skipping green over an
+          # incomplete release would leave Universe pinning a hole in it.
+          if [ "$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" "$api/releases/tags/$VERSION")" = "200" ]; then
+            have=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" "$api/releases/tags/$VERSION" | python3 -c 'import json,sys; print("\n".join(a["name"] for a in json.load(sys.stdin)["assets"]))')
+            missing=""
+            for f in xtminer-v* SHA256SUMS.txt; do
+              [ -f "$f" ] || continue
+              grep -qxF "$f" <<<"$have" || missing="$missing $f"
+            done
+            if [ -n "$missing" ]; then
+              echo "release $VERSION exists but is missing:$missing (an earlier run likely died mid-upload; delete the release and re-run to republish)"
+              exit 1
+            fi
+            echo "release $VERSION already published with all assets; skipping"
+            exit 0
+          fi
           prerelease=false
           case "$VERSION" in *-*) prerelease=true ;; esac
           body="xtminer $VERSION, built from ${{ github.sha }}. Tari Universe pins the archives below by SHA-256 from the SHA256SUMS.txt manifest."
